@@ -1,0 +1,260 @@
+// ============================================================
+// Kindwell — In-Kind Donations Platform — data model
+// ------------------------------------------------------------
+// PostgreSQL (Neon-ready). Chosen over a document store because
+// this is a transactional giving system: donated VALUE is stored
+// as DECIMAL (never float), needs must decrement atomically when a
+// donation is received, every entity is joined by enforced foreign
+// keys, and a donation's lifecycle is a real state machine. Status
+// and role enums make invalid states unrepresentable. This
+// relational integrity is the reason SQL is the right call for
+// donation / fulfilment / impact data.
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---- Roles ----
+enum Role {
+  DONOR // gives goods & services, tracks impact
+  NONPROFIT // recipient org — manages needs, confirms receipt, acknowledges
+  ADMIN // back-office — oversees donations, purchase orders, reporting
+}
+
+// ---- Donation lifecycle (state machine) ----
+enum DonationStatus {
+  PLEDGED // donor committed goods/services
+  PROCURING // goods: platform auto-created a purchase order against a supplier
+  FULFILLED // goods shipped by supplier / service delivered
+  RECEIVED // nonprofit confirmed the items/service arrived
+  ACKNOWLEDGED // nonprofit sent a thank-you to the donor
+  CANCELLED
+}
+
+// ---- Catalog item kind ----
+enum ItemType {
+  GOODS // physical items procured through a supplier
+  SERVICE // donated services (no procurement step)
+}
+
+enum ItemCategory {
+  FOOD
+  CLOTHING
+  HYGIENE
+  SCHOOL_SUPPLIES
+  HOUSEHOLD
+  MEDICAL
+  TECHNOLOGY
+  PROFESSIONAL_SERVICE
+}
+
+// ---- Purchase order lifecycle (automated procurement) ----
+enum PoStatus {
+  DRAFT
+  SENT // auto-sent to the (stubbed) supplier
+  CONFIRMED // supplier accepted
+  SHIPPED // supplier dispatched -> donation becomes FULFILLED
+  CANCELLED
+}
+
+enum NeedPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+// ============================================================
+// Users
+// ============================================================
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         Role     @default(DONOR)
+  company      String? // donor's employer/foundation, optional
+  phone        String?
+  createdAt    DateTime @default(now())
+
+  // A nonprofit user manages exactly one organisation (recipient).
+  nonprofit       Nonprofit? @relation("NonprofitManager")
+  donations       Donation[] @relation("DonationDonor")
+
+  @@index([role])
+}
+
+// ============================================================
+// Nonprofits (recipient organisations)
+// ============================================================
+model Nonprofit {
+  id        String       @id @default(cuid())
+  name      String
+  mission   String
+  category  ItemCategory
+  city      String
+  state     String
+  accent    String // brand accent colour token for the UI avatar
+  // managing nonprofit user (one-to-one)
+  managerId String?      @unique
+  manager   User?        @relation("NonprofitManager", fields: [managerId], references: [id])
+
+  needs     Need[]
+  donations Donation[]
+
+  @@index([category])
+}
+
+// ============================================================
+// Needs / wishlist — what a nonprofit is requesting, mapped to a
+// catalog item so donors can fulfil with valued, impact-bearing goods.
+// ============================================================
+model Need {
+  id            String       @id @default(cuid())
+  nonprofitId   String
+  nonprofit     Nonprofit    @relation(fields: [nonprofitId], references: [id], onDelete: Cascade)
+  catalogItemId String
+  catalogItem   CatalogItem  @relation(fields: [catalogItemId], references: [id])
+  targetQty     Int // how many units the org needs
+  fulfilledQty  Int          @default(0) // decremented-up as donations are received
+  priority      NeedPriority @default(MEDIUM)
+  note          String?
+  createdAt     DateTime     @default(now())
+
+  @@index([nonprofitId])
+  @@index([catalogItemId])
+}
+
+// ============================================================
+// Catalog of goods & services (value + impact metric)
+// ============================================================
+model CatalogItem {
+  id            String       @id @default(cuid())
+  sku           String       @unique
+  name          String
+  type          ItemType
+  category      ItemCategory
+  unit          String // "box", "kit", "each", "hour"
+  unitValue     Decimal      @db.Decimal(10, 2) // fair-market value per unit
+  // Impact model: each unit yields `impactPerUnit` of `impactMetric`.
+  impactMetric  String // e.g. "meals", "families", "students", "hours of care"
+  impactPerUnit Decimal      @db.Decimal(10, 2)
+  description   String
+  active        Boolean      @default(true)
+
+  needs         Need[]
+  lines         DonationLine[]
+
+  @@index([category])
+}
+
+// ============================================================
+// Donations + line items (a donor gives one or more catalog items
+// to one recipient nonprofit)
+// ============================================================
+model Donation {
+  id          String         @id @default(cuid())
+  number      String         @unique // human-facing, e.g. "DON-1042"
+  status      DonationStatus @default(PLEDGED)
+
+  donorId     String
+  donor       User           @relation("DonationDonor", fields: [donorId], references: [id])
+  nonprofitId String
+  nonprofit   Nonprofit      @relation(fields: [nonprofitId], references: [id])
+
+  donorNote   String?
+
+  // denormalised rollups (decimals for money)
+  totalValue  Decimal        @db.Decimal(12, 2) @default(0)
+  itemCount   Int            @default(0)
+
+  pledgedAt      DateTime    @default(now())
+  fulfilledAt    DateTime?
+  receivedAt     DateTime?
+  acknowledgedAt DateTime?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  lines          DonationLine[]
+  purchaseOrder  PurchaseOrder?
+  acknowledgment Acknowledgment?
+
+  @@index([status])
+  @@index([donorId])
+  @@index([nonprofitId])
+}
+
+model DonationLine {
+  id            String      @id @default(cuid())
+  donationId    String
+  donation      Donation    @relation(fields: [donationId], references: [id], onDelete: Cascade)
+  catalogItemId String
+  catalogItem   CatalogItem @relation(fields: [catalogItemId], references: [id])
+
+  quantity      Int
+  unitValue     Decimal     @db.Decimal(10, 2) // snapshot at pledge time
+  lineValue     Decimal     @db.Decimal(12, 2)
+  // impact snapshot so reporting is stable even if the catalog changes
+  impactMetric  String
+  impactValue   Decimal     @db.Decimal(12, 2)
+
+  @@index([donationId])
+}
+
+// ============================================================
+// Purchase orders (automated procurement) + supplier stub
+// ============================================================
+model Supplier {
+  id           String  @id @default(cuid())
+  name         String
+  category     ItemCategory
+  contactEmail String
+  leadTimeDays Int // simulated fulfilment lead time
+  active       Boolean @default(true)
+
+  purchaseOrders PurchaseOrder[]
+
+  @@index([category])
+}
+
+model PurchaseOrder {
+  id          String   @id @default(cuid())
+  number      String   @unique // e.g. "PO-5042"
+  status      PoStatus @default(DRAFT)
+
+  donationId  String   @unique
+  donation    Donation @relation(fields: [donationId], references: [id], onDelete: Cascade)
+  supplierId  String
+  supplier    Supplier @relation(fields: [supplierId], references: [id])
+
+  totalCost   Decimal  @db.Decimal(12, 2)
+  // Supplier integration hook — stubbed for the demo. A real supplier
+  // API (e.g. a wholesaler / marketplace) would populate supplierRef
+  // with its order id after the POST.
+  supplierRef String?
+
+  createdAt   DateTime @default(now())
+  sentAt      DateTime?
+  shippedAt   DateTime?
+
+  @@index([status])
+  @@index([supplierId])
+}
+
+// ============================================================
+// Acknowledgments (nonprofit -> donor thank-you)
+// ============================================================
+model Acknowledgment {
+  id          String   @id @default(cuid())
+  donationId  String   @unique
+  donation    Donation @relation(fields: [donationId], references: [id], onDelete: Cascade)
+  message     String
+  signedBy    String // the nonprofit staffer's name
+  createdAt   DateTime @default(now())
+}
